@@ -78,6 +78,21 @@ static IM3Module at(int index) {
 	return (index < 0 || index >= module_count) ? NULL : modules[index];
 }
 
+#if d_burrowGuestMemory
+/*
+ * With the guest's bytes in a shared WebAssembly.Memory, native code can grow it while wasm3 is not
+ * looking. The page count and length wasm3 keeps are re-read wherever native code may have run:
+ * when a host call returns and when an entry is made.
+ */
+static void guest_sync(void) {
+	#if !d_burrowMutantNoRefresh
+	if (g_burrowGuest && g_burrowGuest->mallocated) m3_GuestSync(g_burrowGuest);
+	#endif
+}
+#else
+	#define guest_sync() ((void) 0)
+#endif
+
 /*
  * memory_limit caps every guest's linear memory in bytes; 0 leaves it uncapped.
  *
@@ -155,6 +170,7 @@ __attribute__((export_name("burrow_run_start"))) int burrow_run_start(int index)
 	errbuf[0] = 0;
 	IM3Module mod = at(index);
 	if (!mod) return say("bad module", -1);
+	guest_sync();
 	M3Result r = m3_RunStart(mod);
 	if (r) return fail(r, -2);
 	return 0;
@@ -235,7 +251,9 @@ __attribute__((export_name("burrow_global"))) int burrow_global(
 static const void* trampoline(IM3Runtime r, IM3ImportContext ctx, uint64_t* sp, void* mem) {
 	(void) r;
 	int id = (int) (intptr_t) ctx->userdata;
-	return host_call(id, sp, mem) ? m3Err_trapAbort : m3Err_none;
+	int trapped = host_call(id, sp, mem);
+	guest_sync();
+	return trapped ? m3Err_trapAbort : m3Err_none;
 }
 
 static int claim_trampoline(IM3Module mod) {
@@ -328,6 +346,7 @@ static int64_t call_function(IM3Function f, int32_t a0, int32_t a1, int32_t a2, 
 	burrow_fuse_apply();
 	#endif
 #endif
+	guest_sync();
 	const void* args[4] = {&a0, &a1, &a2, &a3};
 	uint32_t n = m3_GetArgCount(f);
 	if (n > 4) return say("more than four arguments", -2);
@@ -388,12 +407,17 @@ __attribute__((export_name("burrow_mem_ptr"))) void* burrow_mem_ptr(int index) {
 	IM3Module mod = at(index);
 	if (!mod) return NULL;
 	size_t size = 0;
+#if d_burrowGuestMemory
+	/* the bytes are in the shared Memory at base 0, not in this module's memory */
+	return NULL;
+#endif
 	return m3_GetMemory(mod, &size, 0);
 }
 
 __attribute__((export_name("burrow_mem_size"))) int burrow_mem_size(int index) {
 	IM3Module mod = at(index);
 	if (!mod) return 0;
+	guest_sync();
 	return (int) m3_GetMemorySize(mod, 0);
 }
 
@@ -410,6 +434,7 @@ __attribute__((export_name("burrow_grow_memory"))) int burrow_grow_memory(int in
 	if (!mod) return say("bad module", -1);
 	if (!mod->numMemories) return say("module has no memory", -2);
 	IM3Memory memory = mod->memories[0];
+	guest_sync();
 	if ((u64) pages <= memory->numPages) return 0;
 	M3Result r = ResizeMemory(rt, memory, (u64) pages);
 	if (r) return fail(r, -3);
@@ -552,3 +577,200 @@ __attribute__((export_name("burrow_table_find"))) int burrow_table_find(
 	}
 	return -1;
 }
+
+#if d_burrowReenter
+/*
+ * Entering the interpreter from inside a host call, without JavaScript in between.
+ *
+ * Built only with BURROW_REENTER=1 (wasm3-reenter.patch gives m3_CallSlots and the stack limits it
+ * relies on). A raw function call already sets runtime->stack to its own frame, so a call made from
+ * the host function starts above every live slot of the outer call.
+ */
+
+/* the same import as host_call, with the arguments as scalars so a wasm function can answer it */
+__attribute__((import_module("burrow"), import_name("host_direct"))) extern int host_direct(
+	int id, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7
+);
+
+/* the same for a signature of nine to nineteen slots, the stack pointer included */
+__attribute__((import_module("burrow"), import_name("host_wide"))) extern int host_wide(
+	int id, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9, int a10,
+	int a11, int a12, int a13, int a14, int a15, int a16, int a17, int a18
+);
+
+/* id in bits 0-15, parameter count in 16-23, 1 in bit 24 when the import returns a value */
+static const void* trampoline_direct(IM3Runtime r, IM3ImportContext ctx, uint64_t* sp, void* mem) {
+	(void) r;
+	(void) mem;
+	uintptr_t u = (uintptr_t) ctx->userdata;
+	int id = (int) (u & 0xffff);
+	int n = (int) ((u >> 16) & 0xff);
+	int ret = (int) ((u >> 24) & 1);
+	const uint64_t* a = sp + ret;
+	int v;
+	if (n > 8) {
+		int32_t w[19] = {0};
+		for (int k = 0; k < n; k++) w[k] = (int32_t) a[k];
+		v = host_wide(
+			id, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
+			w[13], w[14], w[15], w[16], w[17], w[18]
+		);
+		guest_sync();
+		if (ret) sp[0] = (uint32_t) v;
+		return m3Err_none;
+	}
+	switch (n) {
+		case 0: v = host_direct(id, 0, 0, 0, 0, 0, 0, 0, 0); break;
+		case 1: v = host_direct(id, (int) a[0], 0, 0, 0, 0, 0, 0, 0); break;
+		case 2: v = host_direct(id, (int) a[0], (int) a[1], 0, 0, 0, 0, 0, 0); break;
+		case 3: v = host_direct(id, (int) a[0], (int) a[1], (int) a[2], 0, 0, 0, 0, 0); break;
+		case 4:
+			v = host_direct(id, (int) a[0], (int) a[1], (int) a[2], (int) a[3], 0, 0, 0, 0);
+			break;
+		case 5:
+			v = host_direct(
+				id, (int) a[0], (int) a[1], (int) a[2], (int) a[3], (int) a[4], 0, 0, 0
+			);
+			break;
+		case 6:
+			v = host_direct(
+				id, (int) a[0], (int) a[1], (int) a[2], (int) a[3], (int) a[4], (int) a[5], 0, 0
+			);
+			break;
+		case 7:
+			v = host_direct(
+				id, (int) a[0], (int) a[1], (int) a[2], (int) a[3], (int) a[4], (int) a[5],
+				(int) a[6], 0
+			);
+			break;
+		default:
+			v = host_direct(
+				id, (int) a[0], (int) a[1], (int) a[2], (int) a[3], (int) a[4], (int) a[5],
+				(int) a[6], (int) a[7]
+			);
+			break;
+	}
+	guest_sync();
+	if (ret) sp[0] = (uint32_t) v;
+	return m3Err_none;
+}
+
+/* like burrow_link, but the import is answered by host_direct(id, args...) with up to eight i32, or
+ * host_wide past that */
+__attribute__((export_name("burrow_link_direct"))) int burrow_link_direct(
+	int module_index, const char* module_name, const char* field, const char* sig
+) {
+	errbuf[0] = 0;
+	IM3Module mod = at(module_index);
+	if (!mod) return say("bad module", -1);
+	const char* open = strchr(sig, '(');
+	const char* close = strrchr(sig, ')');
+	if (!open || !close || close < open || close - open - 1 > 19) return say("bad signature", -4);
+	int id = claim_trampoline(mod);
+	if (id < 0) return say("too many linked imports", -2);
+	uintptr_t u = (uintptr_t) id | ((uintptr_t) (close - open - 1) << 16) |
+				  ((uintptr_t) (sig[0] != 'v') << 24);
+	M3Result r =
+		m3_LinkRawFunctionEx(mod, module_name, field, sig, trampoline_direct, (const void*) u);
+	if (r) {
+		trampoline_owner[id] = NULL;
+		return fail(r, -3);
+	}
+	return id;
+}
+
+/* an export's function handle, which burrow_call_at takes; 0 when the module has no such export */
+__attribute__((export_name("burrow_handle"))) int burrow_handle(int index, const char* name) {
+	errbuf[0] = 0;
+	IM3Module mod = at(index);
+	if (!mod) return say("bad module", 0);
+	IM3Function f;
+	M3Result r = m3_FindFunctionIn(&f, mod, name);
+	if (r) return fail(r, 0);
+	return (int) (intptr_t) f;
+}
+
+/*
+ * Calls a function by handle with up to eight i32 arguments, answering its first result (0 for
+ * none).
+ *
+ * No fusion pass here: it rewrites code pages and this call may run with an outer call's frames on
+ * the stack. A failure leaves the text in the error buffer and traps, which unwinds every frame
+ * above the outermost call; burrow_recover then puts the runtime back.
+ */
+__attribute__((export_name("burrow_call_at"))) int burrow_call_at(
+	int handle, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7
+) {
+	IM3Function f = (IM3Function) (intptr_t) handle;
+	const uint64_t args[8] = {(uint32_t) a0, (uint32_t) a1, (uint32_t) a2, (uint32_t) a3,
+							  (uint32_t) a4, (uint32_t) a5, (uint32_t) a6, (uint32_t) a7};
+	uint64_t out = 0;
+	guest_sync();
+	#if d_burrowMutantBase
+	void* kept = rt->stack;
+	rt->stack = rt->originStack;
+	#endif
+	M3Result r = m3_CallSlots(f, f->funcType->numArgs, args, &out);
+	#if d_burrowMutantBase
+	rt->stack = kept;
+	#endif
+	if (r) {
+		strncpy(errbuf, r, sizeof(errbuf) - 1);
+		__builtin_trap();
+	}
+	return (int) (uint32_t) out;
+}
+
+/* burrow_call_at for a function of up to nineteen slots; the call takes the function's own argument
+ * count */
+__attribute__((export_name("burrow_call_at_wide"))) int burrow_call_at_wide(
+	int handle, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, int a9,
+	int a10, int a11, int a12, int a13, int a14, int a15, int a16, int a17, int a18
+) {
+	IM3Function f = (IM3Function) (intptr_t) handle;
+	const uint64_t args[19] = {(uint32_t) a0,  (uint32_t) a1,  (uint32_t) a2,  (uint32_t) a3,
+							   (uint32_t) a4,  (uint32_t) a5,  (uint32_t) a6,  (uint32_t) a7,
+							   (uint32_t) a8,  (uint32_t) a9,  (uint32_t) a10, (uint32_t) a11,
+							   (uint32_t) a12, (uint32_t) a13, (uint32_t) a14, (uint32_t) a15,
+							   (uint32_t) a16, (uint32_t) a17, (uint32_t) a18};
+	uint64_t out = 0;
+	guest_sync();
+	#if d_burrowMutantBase
+	void* kept = rt->stack;
+	rt->stack = rt->originStack;
+	#endif
+	M3Result r = m3_CallSlots(f, f->funcType->numArgs, args, &out);
+	#if d_burrowMutantBase
+	rt->stack = kept;
+	#endif
+	if (r) {
+		strncpy(errbuf, r, sizeof(errbuf) - 1);
+		__builtin_trap();
+	}
+	return (int) (uint32_t) out;
+}
+
+/*
+ * Puts the runtime back after a trap unwound through the interpreter's frames without running its
+ * cleanup: the stack base, the native stack mark and the exception depth all belong to the
+ * outermost call. The error text a failed burrow_call_at wrote is left alone.
+ */
+__attribute__((export_name("burrow_recover"))) void burrow_recover(void) {
+	rt->stack = rt->originStack;
+	rt->stackLimit = NULL;
+	#if d_m3HasExceptionHandling
+	rt->tryDepth = 0;
+	rt->exceptionNesting = 0;
+	#endif
+}
+
+/* tests: 0 slots left above the live frame, 1 slots from the stack's origin to the memory's limit
+ */
+__attribute__((export_name("burrow_stack_state"))) int burrow_stack_state(int index, int which) {
+	IM3Module mod = at(index);
+	if (!mod || !mod->numMemories) return -1;
+	if (which == 0)
+		return (int) (rt->numStackSlots - ((m3slot_t*) rt->stack - (m3slot_t*) rt->originStack));
+	return (int) ((m3slot_t*) mod->memories[0]->mallocated->maxStack - (m3slot_t*) rt->originStack);
+}
+#endif

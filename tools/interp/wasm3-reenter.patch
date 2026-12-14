@@ -1,0 +1,84 @@
+--- a/m3_env.c	2026-10-08 22:05:27
++++ b/m3_env.c	2026-10-08 22:06:09
+@@ -860,7 +860,9 @@
+         memory->mallocated->runtime = io_runtime;
+         memory->mallocated->memory  = memory;
+ 
+-        memory->mallocated->maxStack = (m3slot_t*)io_runtime->stack + io_runtime->numStackSlots;
++        // the end of the buffer, not stack + n: a resize inside a host function sees stack at that
++        // call's frame, and a limit past the buffer lets a deep call run off it
++        memory->mallocated->maxStack = (m3slot_t*)(io_runtime->originStack ? io_runtime->originStack : io_runtime->stack) + io_runtime->numStackSlots;
+ 
+         m3log(runtime, "resized old: %p; mem: %p; length: %zu; pages: %llu", oldMallocated, memory->mallocated, memory->mallocated->length, (unsigned long long)memory->numPages);
+     } else {
+@@ -1686,6 +1688,13 @@
+ 
+     size_t needed    = ((size_t)ftype->numRets + ftype->numArgs) * sizeof(u64);
+     size_t available = (size_t)runtime->numStackSlots * sizeof(m3slot_t);
++
++    // a call from inside a host function starts at runtime->stack, which is that call's frame and
++    // not the origin: what is left is the buffer's end less where this frame starts
++    if (runtime->originStack) {
++        size_t used = (size_t)((u8*)runtime->stack - (u8*)runtime->originStack);
++        available = used < available ? available - used : 0;
++    }
+ 
+     if (needed > available) {
+         return m3Err_trapStackOverflow;
+@@ -1836,9 +1845,46 @@
+     result = RunCodeChecked(runtime, i_function);
+ 
+     ReportNativeStackUsage();
++
++    runtime->lastCalled = result ? NULL : i_function;
++
++    _catch: return result;
++}
++
++// m3_Call for a host that already holds its arguments as 64-bit slots and wants the first result as
++// one: no type switch, no pointer array. Safe to call from inside a host function (the frame it
++// starts at is runtime->stack, which a raw call sets to its own), and then it does not touch the
++// outer call's slots below it.
++M3Result m3_CallSlots (IM3Function i_function, uint32_t i_argc, const uint64_t* i_args, uint64_t* o_ret)
++{
++    IM3Runtime  runtime = i_function->module->runtime;
++    IM3FuncType ftype   = i_function->funcType;
++    M3Result    result  = m3Err_none;
++    u8*         s       = NULL;
+ 
++    if (i_argc != ftype->numArgs) {
++        return m3Err_argumentCountMismatch;
++    }
++    if (!i_function->compiled) {
++        return m3Err_missingCompiledCode;
++    }
++
++_   (checkStartFunction(i_function->module))
++
++_   (GetStackPointerForArgs(i_function, &s))
++
++    for (u32 i = 0; i < i_argc; ++i) {
++        ((u64*)s)[i] = i_args[i];
++    }
++
++    result = RunCodeChecked(runtime, i_function);
++
+     runtime->lastCalled = result ? NULL : i_function;
+ 
++    if (not result and o_ret and ftype->numRets) {
++        *o_ret = *(u64*)runtime->stack;
++    }
++
+     _catch: return result;
+ }
+ 
+--- a/wasm3.h	2026-10-08 22:05:27
++++ b/wasm3.h	2026-10-08 22:06:10
+@@ -441,6 +441,7 @@
+ M3Result         m3_CallVL (IM3Function i_function, va_list i_args);
+ M3Result         m3_Call (IM3Function i_function, uint32_t i_argc, const void* i_argptrs[]);
+ M3Result         m3_CallArgv (IM3Function i_function, uint32_t i_argc, const char* i_argv[]);
++M3Result         m3_CallSlots (IM3Function i_function, uint32_t i_argc, const uint64_t* i_args, uint64_t* o_ret);
+ 
+ M3Result         m3_GetResultsV (IM3Function i_function, ...);
+ M3Result         m3_GetResultsVL (IM3Function i_function, va_list o_rets);

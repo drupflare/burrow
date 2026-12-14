@@ -55,6 +55,13 @@ describe('createInterpreter', () => {
 		expect(vm.memoryBytes).toBeGreaterThan(0);
 		expect(DEFAULT_STACK_BYTES).toBe(8 * 1024 * 1024);
 	});
+
+	it('supplies the re-entry build its host_direct import and runs a guest', async () => {
+		const imports = WebAssembly.Module.imports(module).map((i) => `${i.module}.${i.name}`);
+		expect(imports).toContain('burrow.host_direct');
+		const vm = await fresh();
+		expect(vm.load(wat(ADDER)).call('add', 2, 3)).toBe(5);
+	});
 });
 
 describe('a loaded guest', () => {

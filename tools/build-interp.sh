@@ -4,12 +4,26 @@
 # The binary is committed, so this only runs when the shim or the pinned wasm3 changes. Re-run it
 # and commit the result; do not edit the .wasm.
 #
-# Three variables change what it builds, and the committed binary uses none of them:
+# Variables change what it builds, and the committed binary uses none of them:
 #
 #   BURROW_INTERP_OUT     where the binary goes, instead of src/vendor/wasm3.wasm
 #   BURROW_FUSE_CATALOG   the fusion catalog, instead of tools/interp/fuse-catalog.json
 #   BURROW_PROFILE=1      a build that counts dispatches per site, for tools/interp/trace.ts; it
 #                         also writes <out>.fusible.json, the operations a catalog tile may hold
+#   BURROW_REENTER=0      a build without wasm3-reenter.patch and the shim's burrow_call_at family; the
+#                         default builds them in, which enter the interpreter from inside a host call and
+#                         add a host_direct import (createInterpreter supplies it)
+#   BURROW_REENTER_MUTANT=base
+#                         with BURROW_REENTER=1, a build whose burrow_call_at enters at the stack's
+#                         origin instead of the live frame, for a test that must fail
+#   BURROW_GUEST_MEMORY=1 a build whose guest bytes live in a second memory, the imported
+#                         env.guest_memory (memory 1); the interpreter's own memory is imported too, as
+#                         env.memory. wasm3-guest-memory.patch, then guest-memory.mjs over the linked wat.
+#                         It combines with BURROW_REENTER=1; a module with more than one memory, a
+#                         memory64 or a second memory-owning module is refused
+#   BURROW_GUEST_MEMORY_MUTANT=norefresh
+#                         with BURROW_GUEST_MEMORY=1, a build that never re-reads the shared memory's
+#                         size after native code ran, for a test that must fail
 #
 # A per-guest catalog is those three in turn: a profile build, a trace of the guest, the trace
 # mined by tools/seq-mine.ts, and a build against what it mined.
@@ -21,6 +35,12 @@ WORK="${TMPDIR:-/tmp}/burrow-interp"
 OUT="${BURROW_INTERP_OUT:-$ROOT/src/vendor/wasm3.wasm}"
 CATALOG="${BURROW_FUSE_CATALOG:-$HERE/interp/fuse-catalog.json}"
 PROFILE="${BURROW_PROFILE:-0}"
+REENTER="${BURROW_REENTER:-1}"
+GUEST="${BURROW_GUEST_MEMORY:-0}"
+if [ "$GUEST" = 1 ] && [ "$PROFILE" = 1 ]; then
+	echo "BURROW_GUEST_MEMORY=1 does not combine with BURROW_PROFILE=1." >&2
+	exit 1
+fi
 
 # pinned to a SHA: an interpreter is the one dependency whose behaviour must not move under the
 # benchmarks, and a branch name moves
@@ -58,6 +78,12 @@ patch -s -p1 -d "$SRC" < "$HERE/interp/wasm3-fold-loop-back-edge.patch"
 patch -s -p1 -d "$SRC" < "$HERE/interp/wasm3-fuse-hook.patch"
 # a register spill written by the op that produced the value, or not written at all after a tee
 patch -s -p1 -d "$SRC" < "$HERE/interp/wasm3-fold-spill.patch"
+if [ "$GUEST" = 1 ]; then
+	patch -s -p1 -d "$SRC" < "$HERE/interp/wasm3-guest-memory.patch"
+fi
+if [ "$REENTER" = 1 ]; then
+	patch -s -p1 -d "$SRC" < "$HERE/interp/wasm3-reenter.patch"
+fi
 
 # one handler per catalog tile, running its operations with no dispatch between them
 node "$HERE/interp/gen-fuse.mjs" "$CATALOG" "$SRC/m3_exec.h" "$SRC/m3_fuse.h"
@@ -77,6 +103,15 @@ CFLAGS=(
 	-O3 -DNDEBUG -I"$SRC" "-ffile-prefix-map=$SRC=wasm3"
 	-Dd_m3HasWASI=0 -Dd_m3HasTracer=0 -Dd_m3HasUVWASI=0 -Dd_m3Fuse=1 -mtail-call
 )
+if [ "$REENTER" = 1 ]; then
+	CFLAGS+=(-Dd_burrowReenter=1)
+	if [ "${BURROW_REENTER_MUTANT:-}" = base ]; then CFLAGS+=(-Dd_burrowMutantBase=1); fi
+fi
+if [ "$GUEST" = 1 ]; then
+	# one i32 memory only: the access macros name the guest's memory 1 and nothing else
+	CFLAGS+=(-Dd_burrowGuestMemory=1 -Dd_m3HasMultiMemory=0 -Dd_m3HasMemory64=0)
+	if [ "${BURROW_GUEST_MEMORY_MUTANT:-}" = norefresh ]; then CFLAGS+=(-Dd_burrowMutantNoRefresh=1); fi
+fi
 # -mtail-call: workerd supports the tail-call proposal, and wasm3's dispatch is built on musttail.
 # STACK_SIZE must exceed d_m3MaxNativeStack (8 MiB - 128 KiB) or wasm3's stack-limit computation
 # underflows and every guest call traps as a stack overflow before it runs an instruction.
@@ -88,6 +123,8 @@ LDFLAGS=(
 	-mtail-call
 	-sEXPORTED_FUNCTIONS='["_malloc","_free"]'
 )
+# an imported memory 0 keeps the interpreter's own memory ahead of the guest's in the index space
+if [ "$GUEST" = 1 ]; then LDFLAGS+=(-sIMPORTED_MEMORY=1); fi
 
 if [ "$PROFILE" = 1 ]; then
 	patch -s -p1 -d "$SRC" < "$HERE/interp/wasm3-profile-dispatch.patch"
@@ -106,6 +143,10 @@ else
 
 	# emcc cannot emit a typed dispatch table; LLVM has no function-references target feature
 	wasm-tools print "$OUT" -o "$WORK/interp.wat"
+	if [ "$GUEST" = 1 ]; then
+		node "$HERE/interp/guest-memory.mjs" "$WORK/interp.wat" "$WORK/interp-gm.wat"
+		mv "$WORK/interp-gm.wat" "$WORK/interp.wat"
+	fi
 	node "$HERE/interp/typed-dispatch.mjs" "$WORK/interp.wat" "$WORK/interp-typed.wat"
 	wasm-tools parse "$WORK/interp-typed.wat" -o "$OUT"
 fi

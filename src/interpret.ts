@@ -160,6 +160,17 @@ interface Shim {
 	burrow_table_clear(owner: number, slot: number, count: number): number;
 	burrow_unload(index: number): number;
 	burrow_fused(): number;
+	burrow_handle(index: number, name: number): number;
+	burrow_call_at(handle: number, ...args: number[]): number;
+	burrow_call_at_wide(handle: number, ...args: number[]): number;
+}
+
+/** @internal the native half's view of the interpreter, from {@link WasmInterpreter.reentry} */
+export interface Reentry {
+	memory: WebAssembly.Memory;
+	callAt(...args: number[]): number;
+	callAtWide(...args: number[]): number;
+	handle(index: number, name: string): number;
 }
 
 const encoder = new TextEncoder();
@@ -189,9 +200,18 @@ export async function createInterpreter(options: InterpreterOptions): Promise<Wa
 	const handlers: LinkedImport[] = [];
 	let shim: Shim;
 
+	// the re-entry build imports host_direct; nothing here links an import to it, so it is never called
+	const imported = WebAssembly.Module.imports(options.module).filter(
+		(i) => i.module === 'burrow'
+	);
+	const direct = imported.some((i) => i.name === 'host_direct');
+	// host_wide is the wide bridge's entry; nothing here links it, so a call answers failure and traps
+	const wide = imported.some((i) => i.name === 'host_wide');
 	const instance = await WebAssembly.instantiate(options.module, {
 		env: { emscripten_notify_memory_growth: () => {} },
 		burrow: {
+			...(direct ? { host_direct: () => 0 } : {}),
+			...(wide ? { host_wide: () => 1 } : {}),
 			// i32 only: wider values would need their own slot handling, and nothing burrow links
 			// today needs them
 			host_call: (id: number, sp: number, _mem: number): number => {
@@ -494,6 +514,22 @@ export class WasmInterpreter {
 		const ptr = this.shim.burrow_alloc(bytes.length);
 		this.bytes.set(bytes, ptr);
 		return ptr;
+	}
+
+	/**
+	 * @internal the memory and re-entry entry points a promotion's native half links against. The
+	 * re-entry entries exist only in builds that carry the bridge, which the default build does.
+	 */
+	reentry(): Reentry {
+		const shim = this.shim;
+		const callAt = shim.burrow_call_at as unknown as (...a: number[]) => number;
+		const callAtWide = shim.burrow_call_at_wide as unknown as (...a: number[]) => number;
+		return {
+			memory: shim.memory,
+			callAt: (...a) => callAt(...a),
+			callAtWide: (...a) => callAtWide(...a),
+			handle: (index, name) => shim.burrow_handle(index, this.cstring(name))
+		};
 	}
 
 	/** @internal the guest handle for an already-loaded module */
