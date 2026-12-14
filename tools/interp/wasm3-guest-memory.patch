@@ -1,0 +1,332 @@
+--- a/m3_env.c	2026-10-15 11:04:15
++++ b/m3_env.c	2026-10-15 11:06:31
+@@ -17,6 +17,59 @@
+ #include "m3_host.h"
+ #include "m3_exception.h"
+ #include "m3_info.h"
++#include "m3_exec_defs.h"
++
++#if d_burrowGuestMemory
++#  if d_m3HasMultiMemory || d_m3HasMemory64
++#    error the guest memory build needs d_m3HasMultiMemory and d_m3HasMemory64 at 0
++#  endif
++#  if d_m3GuardedMemory
++#    error the guest memory build cannot use guarded memory
++#  endif
++
++// the one memory whose bytes live in the imported guest memory; wasm3 keeps only its header
++IM3Memory g_burrowGuest;
++static bool g_burrowGuestTaken;
++
++// re-reads the page count from the shared memory: native code can grow it without wasm3
++void m3_GuestSync (IM3Memory memory)
++{
++    u64 pages = (u32)gm_size();
++
++    memory->numPages = pages;
++    memory->mallocated->length = (pages >= 65536) ? 0xffffffffu : (size_t)(pages * 65536);
++}
++
++static M3Result ResizeGuestMemory (IM3Runtime io_runtime, IM3Memory memory, u64 i_numPages)
++{
++    M3Result result = m3Err_none;
++
++    _throwif(m3Err_wasmMemoryOverflow, i_numPages > memory->maxPages);
++    _throwif("linear memory limitation exceeded", i_numPages >= 65536);
++    _throwif("linear memory limitation exceeded",
++             io_runtime->memoryLimit and i_numPages * 65536 > (u64)io_runtime->memoryLimit);
++
++    if (not memory->mallocated) {
++        memory->mallocated = (M3MemoryHeader*)m3_Malloc("Wasm Linear Memory header", sizeof (M3MemoryHeader));
++        _throwifnull(memory->mallocated);
++
++        memory->mallocated->runtime  = io_runtime;
++        memory->mallocated->memory   = memory;
++        memory->mallocated->maxStack = (m3slot_t*)io_runtime->originStack + io_runtime->numStackSlots;
++        memory->mallocated->length   = 0;
++        memory->numPages = 0;
++    }
++
++    // a count below the shared memory's is not a shrink: native code grew it first
++    if (i_numPages > (u32)gm_size()) {
++        _throwif("linear memory limitation exceeded", gm_grow((i32)(i_numPages - (u32)gm_size())) < 0);
++    }
++
++    m3_GuestSync(memory);
++
++    _catch: return result;
++}
++#endif
+ 
+ 
+ IM3Environment m3_NewEnvironment ()
+@@ -750,6 +803,13 @@
+ 
+         memory->pageSize = pageSize;
+ 
++#if d_burrowGuestMemory
++        _throwif("a second module with a memory cannot use the guest memory", g_burrowGuestTaken);
++        _throwif("the guest memory needs 64 KiB pages", pageSize != 65536);
++        g_burrowGuestTaken = true;
++        g_burrowGuest = memory;
++#endif
++
+         // Without a declared maximum a memory may grow to the spec limit of
+         // 2^|addrtype|/pagesize pages, which is the usual 65536 at the default
+         // page size, 2^48 for a 64-bit memory, and a whole address space of
+@@ -776,6 +836,12 @@
+ {
+     M3Result result = m3Err_none;
+ 
++#if d_burrowGuestMemory
++    if (memory == g_burrowGuest) {
++        return ResizeGuestMemory(io_runtime, memory, i_numPages);
++    }
++#endif
++
+     u64 numPagesToAlloc = i_numPages;
+ 
+     if (numPagesToAlloc <= memory->maxPages) {
+@@ -873,6 +939,13 @@
+ 
+ void FreeMemoryBlock (IM3Memory io_memory)
+ {
++#if d_burrowGuestMemory
++    if (io_memory == g_burrowGuest) {
++        g_burrowGuest = NULL;
++        g_burrowGuestTaken = false;
++    }
++#endif
++
+ #if d_m3GuardedMemory
+     Guard_GiveSlot(io_memory->guardSlot);
+     io_memory->guardSlot = NULL;
+@@ -958,8 +1031,7 @@
+ 
+         if (segmentOffset <= io_memory->mallocated->length &&
+             (u64)segment->size <= io_memory->mallocated->length - segmentOffset) {
+-            u8* dest = m3MemData(io_memory->mallocated) + segmentOffset;
+-            memcpy(dest, segment->data, segment->size);
++            gm_init((u32)segmentOffset, segment->data, segment->size);
+         } else {
+             _throw("data segment out of bounds");
+         }
+--- a/m3_env.h	2026-10-15 11:04:15
++++ b/m3_env.h	2026-10-15 11:06:40
+@@ -479,6 +479,11 @@
+ 
+ M3Result ResizeMemory (IM3Runtime io_runtime, IM3Memory io_memory, u64 i_numPages);
+ 
++#if d_burrowGuestMemory
++extern IM3Memory g_burrowGuest;
++void     m3_GuestSync (IM3Memory io_memory);
++#endif
++
+ // Give back whatever is behind io_memory->mallocated, which is the heap or a slot of
+ // the guarded arena depending on the build. Leaves the M3Memory itself alone.
+ void     FreeMemoryBlock (IM3Memory io_memory);
+--- a/m3_exec.h	2026-10-15 11:04:15
++++ b/m3_exec.h	2026-10-15 11:05:51
+@@ -1176,9 +1176,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         if (M3_LIKELY(d_m3MemRangeOk(source, size, _mem))) {
+-            u8* dst = m3MemData(_mem) + destination;
+-            u8* src = m3MemData(_mem) + source;
+-            memmove(dst, src, (size_t)size);
++            gm_move((u32)destination, (u32)source, (u32)size);
+ 
+             nextOp();
+         } else {
+@@ -1201,9 +1199,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         if (M3_LIKELY(d_m3MemRangeOk(source, size, _mem))) {
+-            u8* dst = m3MemData(_mem) + destination;
+-            u8* src = m3MemData(_mem) + source;
+-            memmove(dst, src, (size_t)size);
++            gm_move((u32)destination, (u32)source, (u32)size);
+ 
+             nextOp();
+         } else {
+@@ -1277,8 +1273,7 @@
+     u64 destination = slot(u32);
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+-        u8* mem8 = m3MemData(_mem) + destination;
+-        memset(mem8, (u8)byte, size);
++        gm_fill((u32)destination, (u32)(u8)byte, size);
+         nextOp();
+     } else {
+         d_outOfBoundsMemOp(destination, size);
+@@ -1320,7 +1315,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         if (M3_LIKELY(source <= available and size <= available - source)) {
+-            memcpy(m3MemData(_mem) + destination, segment->data + source, (size_t)size);
++            gm_init((u32)destination, segment->data + source, (u32)size);
+             nextOp();
+         } else {
+             d_outOfBoundsMemOp(source, size);
+@@ -1347,7 +1342,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         if (M3_LIKELY(source <= available and size <= available - source)) {
+-            memcpy(m3MemData(_mem) + destination, segment->data + source, (size_t)size);
++            gm_init((u32)destination, segment->data + source, (u32)size);
+             nextOp();
+         } else {
+             d_outOfBoundsMemOp(source, size);
+@@ -2469,11 +2464,7 @@
+         operand + sizeof (SRC_TYPE) <= _mem->length     \
+     )) {                                                \
+         {                                               \
+-            u8* src8 = m3MemData(_mem) + operand;       \
+-            SRC_TYPE value;                             \
+-            memcpy(&value, src8, sizeof(value));        \
+-            M3_BSWAP_##SRC_TYPE(value);                 \
+-            REG = (DEST_TYPE)value;                     \
++            REG = m3GuestLoad(DEST_TYPE, SRC_TYPE, operand); \
+             d_m3TraceLoad(DEST_TYPE, operand, REG);     \
+         }                                               \
+         nextOpPreloaded ();                             \
+@@ -2491,11 +2482,7 @@
+         operand + sizeof (SRC_TYPE) <= _mem->length     \
+     )) {                                                \
+         {                                               \
+-            u8* src8 = m3MemData(_mem) + operand;       \
+-            SRC_TYPE value;                             \
+-            memcpy(&value, src8, sizeof(value));        \
+-            M3_BSWAP_##SRC_TYPE(value);                 \
+-            REG = (DEST_TYPE)value;                     \
++            REG = m3GuestLoad(DEST_TYPE, SRC_TYPE, operand); \
+             d_m3TraceLoad(DEST_TYPE, operand, REG);     \
+         }                                               \
+         nextOpPreloaded ();                             \
+@@ -2544,11 +2531,7 @@
+       if (m3MemCheck(                                     \
+           operand + sizeof (SRC_TYPE) <= _mem->length     \
+       )) {                                                \
+-          u8* src8 = m3MemData(_mem) + operand;           \
+-          SRC_TYPE value;                                 \
+-          memcpy(&value, src8, sizeof(value));            \
+-          M3_BSWAP_##SRC_TYPE(value);                     \
+-          DEST_TYPE result = (DEST_TYPE)value;            \
++          DEST_TYPE result = m3GuestLoad(DEST_TYPE, SRC_TYPE, operand); \
+           * dest = result;  REG = result;                 \
+           d_m3TraceLoad(DEST_TYPE, operand, result);      \
+           nextOpPreloaded ();                             \
+@@ -2566,11 +2549,7 @@
+       if (m3MemCheck(                                     \
+           operand + sizeof (SRC_TYPE) <= _mem->length     \
+       )) {                                                \
+-          u8* src8 = m3MemData(_mem) + operand;           \
+-          SRC_TYPE value;                                 \
+-          memcpy(&value, src8, sizeof(value));            \
+-          M3_BSWAP_##SRC_TYPE(value);                     \
+-          DEST_TYPE result = (DEST_TYPE)value;            \
++          DEST_TYPE result = m3GuestLoad(DEST_TYPE, SRC_TYPE, operand); \
+           * dest = result;  REG = result;                 \
+           d_m3TraceLoad(DEST_TYPE, operand, result);      \
+           nextOpPreloaded ();                             \
+@@ -2613,10 +2592,7 @@
+     )) {                                                \
+         {                                               \
+             d_m3TraceStore(SRC_TYPE, operand, REG);     \
+-            u8* mem8 = m3MemData(_mem) + operand;       \
+-            DEST_TYPE val = (DEST_TYPE) REG;            \
+-            M3_BSWAP_##DEST_TYPE(val);                  \
+-            memcpy(mem8, &val, sizeof(val));            \
++            m3GuestStore(SRC_TYPE, DEST_TYPE, operand, (SRC_TYPE) REG); \
+         }                                               \
+         nextOpPreloaded ();                             \
+     } else d_outOfBounds;                               \
+@@ -2635,10 +2611,7 @@
+     )) {                                                \
+         {                                               \
+             d_m3TraceStore(SRC_TYPE, operand, value);   \
+-            u8* mem8 = m3MemData(_mem) + operand;       \
+-            DEST_TYPE val = (DEST_TYPE) value;          \
+-            M3_BSWAP_##DEST_TYPE(val);                  \
+-            memcpy(mem8, &val, sizeof(val));            \
++            m3GuestStore(SRC_TYPE, DEST_TYPE, operand, value); \
+         }                                               \
+         nextOpPreloaded ();                             \
+     } else d_outOfBounds;                               \
+@@ -2657,10 +2630,7 @@
+     )) {                                                \
+         {                                               \
+             d_m3TraceStore(SRC_TYPE, operand, value);   \
+-            u8* mem8 = m3MemData(_mem) + operand;       \
+-            DEST_TYPE val = (DEST_TYPE) value;          \
+-            M3_BSWAP_##DEST_TYPE(val);                  \
+-            memcpy(mem8, &val, sizeof(val));            \
++            m3GuestStore(SRC_TYPE, DEST_TYPE, operand, value); \
+         }                                               \
+         nextOpPreloaded ();                             \
+     } else d_outOfBounds;                               \
+@@ -2681,10 +2651,7 @@
+     )) {                                                \
+         {                                               \
+             d_m3TraceStore(TYPE, operand, REG);         \
+-            u8* mem8 = m3MemData(_mem) + operand;       \
+-            TYPE val = (TYPE) REG;                      \
+-            M3_BSWAP_##TYPE(val);                       \
+-            memcpy(mem8, &val, sizeof(val));            \
++            m3GuestStore(TYPE, TYPE, operand, (TYPE) REG); \
+         }                                               \
+         nextOpPreloaded ();                             \
+     } else d_outOfBounds;                               \
+--- a/m3_exec_defs.h	2026-10-15 11:04:15
++++ b/m3_exec_defs.h	2026-10-15 11:05:33
+@@ -16,6 +16,50 @@
+ #define m3MemRuntime(mem)           (((M3MemoryHeader*)(mem))->runtime)
+ #define m3MemInfo(mem)              (((M3MemoryHeader*)(mem))->memory)
+ 
++#if d_burrowGuestMemory
++// The guest's bytes live in a second memory the module imports. C cannot name a memory index, so each
++// access is a call to an import in module "gm"; tools/interp/guest-memory.mjs replaces every call
++// with the instruction it stands for (memory 1) and drops the imports. A guest address is always a
++// u32 here: the bounds check against _mem->length has already passed.
++#  define d_burrowGm(NAME)          __attribute__((import_module("gm"), import_name(NAME)))
++#  define d_burrowGmLoad(NAME)      __attribute__((import_module("gm"), import_name(NAME), pure))
++
++d_burrowGmLoad("ld_i32_i8")  extern i32 gm_ld_i32_i8  (u32 a);
++d_burrowGmLoad("ld_i32_u8")  extern i32 gm_ld_i32_u8  (u32 a);
++d_burrowGmLoad("ld_i32_i16") extern i32 gm_ld_i32_i16 (u32 a);
++d_burrowGmLoad("ld_i32_u16") extern i32 gm_ld_i32_u16 (u32 a);
++d_burrowGmLoad("ld_i32_i32") extern i32 gm_ld_i32_i32 (u32 a);
++d_burrowGmLoad("ld_i64_i8")  extern i64 gm_ld_i64_i8  (u32 a);
++d_burrowGmLoad("ld_i64_u8")  extern i64 gm_ld_i64_u8  (u32 a);
++d_burrowGmLoad("ld_i64_i16") extern i64 gm_ld_i64_i16 (u32 a);
++d_burrowGmLoad("ld_i64_u16") extern i64 gm_ld_i64_u16 (u32 a);
++d_burrowGmLoad("ld_i64_i32") extern i64 gm_ld_i64_i32 (u32 a);
++d_burrowGmLoad("ld_i64_u32") extern i64 gm_ld_i64_u32 (u32 a);
++d_burrowGmLoad("ld_i64_i64") extern i64 gm_ld_i64_i64 (u32 a);
++d_burrowGmLoad("ld_f32_f32") extern f32 gm_ld_f32_f32 (u32 a);
++d_burrowGmLoad("ld_f64_f64") extern f64 gm_ld_f64_f64 (u32 a);
++
++d_burrowGm("st_i32_u8")      extern void gm_st_i32_u8  (u32 a, i32 v);
++d_burrowGm("st_i32_i16")     extern void gm_st_i32_i16 (u32 a, i32 v);
++d_burrowGm("st_i32_i32")     extern void gm_st_i32_i32 (u32 a, i32 v);
++d_burrowGm("st_i64_u8")      extern void gm_st_i64_u8  (u32 a, i64 v);
++d_burrowGm("st_i64_i16")     extern void gm_st_i64_i16 (u32 a, i64 v);
++d_burrowGm("st_i64_i32")     extern void gm_st_i64_i32 (u32 a, i64 v);
++d_burrowGm("st_i64_i64")     extern void gm_st_i64_i64 (u32 a, i64 v);
++d_burrowGm("st_f32_f32")     extern void gm_st_f32_f32 (u32 a, f32 v);
++d_burrowGm("st_f64_f64")     extern void gm_st_f64_f64 (u32 a, f64 v);
++
++// memory.copy 1 1, memory.fill 1, memory.copy 1 0 (from wasm3's own memory), memory.size 1, memory.grow 1
++d_burrowGm("move")           extern void gm_move (u32 dst, u32 src, u32 n);
++d_burrowGm("fill")           extern void gm_fill (u32 dst, u32 byte, u32 n);
++d_burrowGm("init")           extern void gm_init (u32 dst, const void* src, u32 n);
++d_burrowGm("size")           extern i32  gm_size (void);
++d_burrowGm("grow")           extern i32  gm_grow (i32 pages);
++
++#  define m3GuestLoad(DEST_TYPE, SRC_TYPE, ADDR)          gm_ld_##DEST_TYPE##_##SRC_TYPE ((u32)(ADDR))
++#  define m3GuestStore(SRC_TYPE, DEST_TYPE, ADDR, VAL)    gm_st_##SRC_TYPE##_##DEST_TYPE ((u32)(ADDR), (VAL))
++#endif
++
+ #define d_m3BaseOpSig               pc_t _pc, m3stack_t _sp, M3MemoryHeader * _mem, m3reg_t _r0
+ #define d_m3BaseOpArgs              _sp, _mem, _r0
+ #define d_m3BaseOpAllArgs           _pc, _sp, _mem, _r0
