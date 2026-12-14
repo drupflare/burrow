@@ -37,6 +37,10 @@
 			"types": "./dist/interpret.d.ts",
 			"import": "./dist/interpret.js"
 		},
+		"./promote": {
+			"types": "./dist/promote.d.ts",
+			"import": "./dist/promote.js"
+		},
 		"./publish": {
 			"types": "./dist/publish.d.ts",
 			"import": "./dist/publish.js"

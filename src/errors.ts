@@ -91,6 +91,17 @@ export class InterpretError extends BurrowError {
 	}
 }
 
+/** A promotion was refused, or its native half could not be paired with the interpreter. */
+export class PromoteError extends BurrowError {
+	readonly code:
+		'burrow.promote.refused' | 'burrow.promote.unsupported' | 'burrow.promote.bridge';
+
+	constructor(message: string, code: PromoteError['code'], options?: { cause?: unknown }) {
+		super(message, options);
+		this.code = code;
+	}
+}
+
 /**
  * A dynamic library could not be read, placed or linked.
  *

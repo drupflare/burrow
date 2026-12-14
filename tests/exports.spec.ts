@@ -10,6 +10,7 @@ import * as indexModule from '../src/index.js';
 import * as interpretModule from '../src/interpret.js';
 import * as parallelModule from '../src/parallel.js';
 import * as probeModule from '../src/probe.js';
+import * as promoteModule from '../src/promote.js';
 import * as publishModule from '../src/publish.js';
 import * as registryModule from '../src/registry.js';
 import * as runtimeModule from '../src/runtime.js';
@@ -47,6 +48,7 @@ const SUBPATHS: Array<[string, string, Record<string, unknown>, string]> = [
 	['./interpret', 'interpret', interpretModule, 'createInterpreter'],
 	['./parallel', 'parallel', parallelModule, 'LanePool'],
 	['./probe', 'probe', probeModule, 'probe'],
+	['./promote', 'promote', promoteModule, 'promote'],
 	['./publish', 'publish', publishModule, 'publishVersion'],
 	['./registry', 'registry', registryModule, 'Burrow'],
 	['./runtime', 'runtime', runtimeModule, 'defineRuntime'],

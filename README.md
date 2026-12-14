@@ -287,6 +287,7 @@ gate. [ADVANCED_USAGE.md](ADVANCED_USAGE.md#security) has the threat model in fu
 | `./doctor`    | `inspectSource`, `inspectWasm`          |
 | `./publish`   | `publishVersion`                        |
 | `./probe`     | `probe`                                 |
+| `./promote`   | `promote`, `pairPromotion`, `Pairing`   |
 | `./parallel`  | `LanePool`, `defineLane`, `LaneTask`    |
 | `./errors`    | every error type and its code           |
 
